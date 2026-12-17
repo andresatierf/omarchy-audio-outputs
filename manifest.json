@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.andresatierf.audio-outputs",
+  "name": "Audio Outputs",
+  "version": "1.0.0",
+  "author": "Andre Freitas",
+  "license": "MIT",
+  "description": "Pick which audio outputs play together, combining several into one",
+  "kinds": [
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "Overlay.qml"
+  }
+}

@@ -1,0 +1,197 @@
+#!/bin/bash
+
+# Audio outputs behind the Omarchy shell's output picker.
+#
+#   omarchy-audio-outputs               summon the picker
+#   omarchy-audio-outputs list          rows for the picker, as JSON
+#   omarchy-audio-outputs apply [S...]  play on outputs S (sink names)
+#   omarchy-audio-outputs off           remove the combined output
+#
+# apply with two or more outputs combines them into one output and makes it the
+# default; with one it plays on that output alone; with none it is `off`. Either
+# way anything already playing follows. Chosen outputs are unmuted, because a
+# muted output stays silent inside a combined one; outputs unmuted here are
+# muted again once they are dropped.
+
+set -uo pipefail
+
+SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
+
+SINK=combined_output
+SINK_DESCRIPTION="Combined output"
+
+# Which outputs this script unmuted. Cleared at logout, as is the combined
+# output itself, since it is a runtime module and not saved config.
+UNMUTED_STATE=${XDG_RUNTIME_DIR:-/tmp}/omarchy-audio-outputs-unmuted
+
+I_BLUETOOTH=$'\U000F00AF'
+I_MONITOR=$'\U000F0379'
+I_HEADPHONES=$'\U000F02CB'
+I_SPEAKER=$'\U000F04C3'
+
+notify() { notify-send -a "Audio outputs" -i audio-speakers -- "$1" "${2-}" >/dev/null 2>&1; }
+
+die() {
+  notify "Audio outputs" "$1"
+  exit 1
+}
+
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 is not installed"; }
+
+combined_module() {
+  pactl list short modules | awk -v s="sink_name=$SINK" '$2 == "module-combine-sink" && index($0, s) { print $1; exit }'
+}
+
+# The sinks inside the combined output, comma separated.
+combined_members() {
+  local id="$1"
+  pactl list short modules | awk -v id="$id" '$1 == id' | grep -o 'slaves=[^ ]*' | cut -d= -f2
+}
+
+# Every real output, as {name, description, muted}, leaving out the combined
+# output itself so it can never be chosen into itself.
+sinks_json() {
+  pactl -f json list sinks 2>/dev/null |
+    jq -c --arg self "$SINK" '[.[] | select(.name != $self)
+      | {name, description: (.description // .name), muted: (.mute == true)}]'
+}
+
+list_outputs() {
+  local module members="" default sinks
+  module=$(combined_module)
+  [[ -n $module ]] && members=$(combined_members "$module")
+  default=$(pactl get-default-sink 2>/dev/null)
+  sinks=$(sinks_json)
+  [[ -z $sinks ]] && sinks='[]'
+
+  jq -n -c \
+    --argjson sinks "$sinks" --arg members "$members" --arg default "$default" \
+    --argjson combined "$([[ -n $module ]] && echo true || echo false)" \
+    --arg g_bt "$I_BLUETOOTH" --arg g_mon "$I_MONITOR" --arg g_hp "$I_HEADPHONES" --arg g_sp "$I_SPEAKER" '
+    def kind:
+      if startswith("bluez_output.") then "bluetooth"
+      elif test("hdmi|displayport"; "i") then "monitor"
+      elif test("usb"; "i") then "headset"
+      else "speaker" end;
+    def glyph: {bluetooth: $g_bt, monitor: $g_mon, headset: $g_hp}[.] // $g_sp;
+    ($members | split(",") | map(select(. != ""))) as $in
+    | {
+        combined: $combined,
+        rows: [ $sinks[] | (.name | kind) as $k | {
+          name: .description,
+          sink: .name,
+          kind: $k,
+          glyph: ($k | glyph),
+          muted: .muted,
+          member: (.name as $n | $in | index($n) != null),
+          default: (.name == $default)
+        } ]
+      }'
+}
+
+move_streams_to() {
+  pactl list short sink-inputs | awk '{ print $1 }' | while read -r input; do
+    pactl move-sink-input "$input" "$1" 2>/dev/null || true
+  done
+}
+
+contains() {
+  local needle="$1" item
+  shift
+  for item in "$@"; do [[ $item == "$needle" ]] && return 0; done
+  return 1
+}
+
+# Unmute what was chosen; mute again what this script unmuted and is now dropped.
+sync_mutes() {
+  local name unmuted=()
+  if [[ -f $UNMUTED_STATE && ! -L $UNMUTED_STATE ]]; then
+    while read -r name; do
+      [[ -z $name ]] && continue
+      if contains "$name" "$@"; then
+        unmuted+=("$name")
+      else
+        pactl set-sink-mute "$name" 1 2>/dev/null || true
+      fi
+    done <"$UNMUTED_STATE"
+  fi
+
+  for name in "$@"; do
+    if [[ $(pactl get-sink-mute "$name" 2>/dev/null) == *yes* ]]; then
+      pactl set-sink-mute "$name" 0
+      contains "$name" "${unmuted[@]}" || unmuted+=("$name")
+    fi
+  done
+
+  rm -f "$UNMUTED_STATE"
+  if (( ${#unmuted[@]} > 0 )); then
+    (umask 077; printf '%s\n' "${unmuted[@]}" >"$UNMUTED_STATE")
+  fi
+}
+
+apply() {
+  local known chosen=() name module slaves
+  # Only names pactl itself reports are accepted, so nothing from the picker
+  # reaches load-module except a real sink name.
+  known=$(sinks_json | jq -r '.[].name')
+  for name in "$@"; do
+    [[ -z $name ]] && continue
+    grep -qxF -- "$name" <<<"$known" || die "No such output: $name"
+    contains "$name" "${chosen[@]}" || chosen+=("$name")
+  done
+
+  module=$(combined_module)
+  [[ -n $module ]] && pactl unload-module "$module"
+
+  sync_mutes "${chosen[@]}"
+
+  case ${#chosen[@]} in
+    0)
+      notify "Combined output off"
+      ;;
+    1)
+      pactl set-default-sink "${chosen[0]}"
+      move_streams_to "${chosen[0]}"
+      ;;
+    *)
+      slaves=$(IFS=,; echo "${chosen[*]}")
+      # The whole value is quoted for the module argument parser, and the
+      # description again inside it, or the name is cut at its first space.
+      pactl load-module module-combine-sink sink_name="$SINK" slaves="$slaves" \
+        "sink_properties='device.description=\"$SINK_DESCRIPTION\"'" >/dev/null ||
+        die "Could not combine the outputs"
+      pactl set-default-sink "$SINK"
+      move_streams_to "$SINK"
+      notify "Playing on ${#chosen[@]} outputs"
+      ;;
+  esac
+}
+
+case "${1-}" in
+  list)
+    need pactl; need jq
+    list_outputs
+    exit 0 ;;
+  apply)
+    need pactl; need jq
+    shift
+    apply "$@"
+    exit 0 ;;
+  off)
+    need pactl; need jq
+    apply
+    exit 0 ;;
+  ""|pick)
+    # The picker is the shell overlay; this script provides its rows and does
+    # its work. The id comes from the manifest we ship beside, so it cannot
+    # drift from the plugin the shell actually loaded.
+    id=$(jq -r '.id // empty' "${SELF%/bin/*}/manifest.json" 2>/dev/null)
+    [[ -n $id ]] || die "Could not read the plugin id from manifest.json"
+    omarchy-shell shell summon "$id" '{}' >/dev/null 2>&1 ||
+      die "The Omarchy shell is not running"
+    exit 0 ;;
+  -h|--help|help)
+    sed -n '3,14p' "$SELF" | sed 's/^# \{0,1\}//'
+    exit 0 ;;
+  *) echo "omarchy-audio-outputs: unknown command '$1'" >&2; exit 2 ;;
+esac
